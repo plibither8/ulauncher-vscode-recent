@@ -19,7 +19,7 @@ from ulauncher.api.shared.item.ExtensionSmallResultItem import ExtensionSmallRes
 from ulauncher.api.shared.action.RenderResultListAction import RenderResultListAction
 from ulauncher.api.shared.action.HideWindowAction import HideWindowAction
 from ulauncher.api.shared.action.ExtensionCustomAction import ExtensionCustomAction
-from fuzzywuzzy import process, fuzz
+from rapidfuzz import process, fuzz
 
 logger = logging.getLogger(__name__)
 
