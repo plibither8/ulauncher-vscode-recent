@@ -64,44 +64,121 @@ class Code:
 		return bool(self.installed_path)
 
 	def get_recents(self):
+		recents = []
+		loaders = (
+			('global state database', self.get_recents_global_state),
+			('storage.json (legacy)', self.get_recents_legacy),
+			('storage.json', self.get_recents_storage_json),
+			('workspace storage', self.get_recents_workspace_storage),
+		)
 
-		# Current
-		if self.global_state_db.exists():
-			logger.debug('getting recents from global state database')
+		for source_name, loader in loaders:
 			try:
-				return self.get_recents_global_state()
-			except Exception as e:
-				logger.error('getting recents from global state database failed', e)
-				if not self.storage_json.exists():
-					raise e
+				source_recents = loader()
+			except Exception:
+				logger.exception('getting recents from %s failed', source_name)
+				continue
 
-		# Legacy
-		if self.storage_json.exists():
-			logger.debug('getting recents from storage.json (legacy)')
-			return self.get_recents_legacy()
+			if source_recents:
+				logger.debug('loaded %d recents from %s', len(source_recents), source_name)
+				recents.extend(source_recents)
+
+		return self.dedupe_recents(recents)
 
 	def get_recents_global_state(self):
+		if not self.global_state_db or not self.global_state_db.exists():
+			return []
+
 		logger.debug('connecting to global state database %s', self.global_state_db)
 		con = sqlite3.connect(self.global_state_db)
 		cur = con.cursor()
 		cur.execute(
 			'SELECT value FROM ItemTable WHERE key = "history.recentlyOpenedPathsList"')
-		json_code, = cur.fetchone()
+		row = cur.fetchone()
+		if not row:
+			logger.debug('global state database does not contain history.recentlyOpenedPathsList')
+			return []
+
+		json_code, = row
 		paths_list = json.loads(json_code)
-		entries = paths_list['entries']
+		entries = paths_list.get('entries', [])
 		logger.debug('found %d entries in global state database', len(entries))
 		return self.parse_entry_paths(entries)
 
 	def get_recents_legacy(self):
 		"""
-		For Visual Studio Code Pre versions before 1.64
+		For Visual Studio Code versions before 1.64
 		:uri https://code.visualstudio.com/updates/v1_64
 		"""
+		if not self.storage_json or not self.storage_json.exists():
+			return []
+
 		logger.debug('loading storage.json')
 		storage = json.load(self.storage_json.open("r"))
-		entries = storage["openedPathsList"]["entries"]
+		entries = storage.get("openedPathsList", {}).get("entries", [])
 		logger.debug('found %d entries in storage.json', len(entries))
 		return self.parse_entry_paths(entries)
+
+	def get_recents_storage_json(self):
+		if not self.storage_json or not self.storage_json.exists():
+			return []
+
+		logger.debug('loading storage.json for current VS Code recents')
+		storage = json.load(self.storage_json.open("r"))
+		recents = []
+
+		last_active_window = storage.get("windowsState", {}).get("lastActiveWindow", {})
+		last_active_folder = last_active_window.get("folder")
+		if last_active_folder:
+			recents.append(self.make_recent(last_active_folder, "folder", "--folder-uri"))
+
+		backup_workspaces = storage.get("backupWorkspaces", {})
+		for folder in backup_workspaces.get("folders", []):
+			folder_uri = folder.get("folderUri")
+			if folder_uri:
+				recents.append(self.make_recent(folder_uri, "folder", "--folder-uri"))
+
+		for workspace in backup_workspaces.get("workspaces", []):
+			config_path = workspace.get("configPath") or workspace.get("workspaceUri")
+			if config_path:
+				recents.append(self.make_recent(config_path, "workspace", "--file-uri"))
+
+		for workspace_uri in storage.get("profileAssociations", {}).get("workspaces", {}):
+			recents.append(self.make_recent(workspace_uri, "folder", "--folder-uri"))
+
+		return recents
+
+	def get_recents_workspace_storage(self):
+		if not self.config_path:
+			return []
+
+		workspace_storage = self.config_path / "User" / "workspaceStorage"
+		if not workspace_storage.exists():
+			return []
+
+		recents = []
+		workspace_files = sorted(
+			workspace_storage.glob("*/workspace.json"),
+			key=lambda path: path.stat().st_mtime,
+			reverse=True,
+		)
+
+		for workspace_file in workspace_files:
+			try:
+				workspace = json.load(workspace_file.open("r"))
+			except Exception:
+				logger.exception('loading workspace file failed: %s', workspace_file)
+				continue
+
+			folder_uri = workspace.get("folder")
+			if folder_uri:
+				recents.append(self.make_recent(folder_uri, "folder", "--folder-uri"))
+
+			config_path = workspace.get("configPath") or workspace.get("workspace")
+			if config_path:
+				recents.append(self.make_recent(config_path, "workspace", "--file-uri"))
+
+		return recents
 
 	@staticmethod
 	def parse_entry_paths(entries):
@@ -131,6 +208,31 @@ class Code:
 				"option": option,
 			})
 		return recents
+
+	@staticmethod
+	def make_recent(uri, icon, option):
+		return {
+			"uri": uri,
+			"label": Code.label_from_uri(uri),
+			"icon": icon,
+			"option": option,
+		}
+
+	@staticmethod
+	def label_from_uri(uri):
+		return unquote(uri.rstrip("/").split("/")[-1])
+
+	@staticmethod
+	def dedupe_recents(recents):
+		unique_recents = []
+		seen_uris = set()
+		for recent in recents:
+			uri = recent.get("uri")
+			if not uri or uri in seen_uris:
+				continue
+			seen_uris.add(uri)
+			unique_recents.append(recent)
+		return unique_recents
 
 	def open_vscode(self, recent, excluded_env_vars):
 		if not self.is_installed():
@@ -165,7 +267,7 @@ class CodeExtension(Extension):
 	def get_ext_result_items(self, query):
 		query_raw = query
 		query = query.lower() if query else ""
-		recents = self.code.get_recents()
+		recents = self.code.get_recents() or []
 		items = []
 		data = []
 		label_matches = process.extract(query, choices=map(
@@ -229,8 +331,11 @@ class ItemEnterEventListener(EventListener):
 
 class PreferencesEventListener(EventListener):
 	def on_event(self, event, extension):
-		extension.keyword = event.preferences["code_kw"]
-		extension.excluded_env_vars = event.preferences['excluded_env_vars']
+		extension.keyword = extension.preferences.get("code_kw", "code")
+		extension.excluded_env_vars = event.preferences.get(
+			"excluded_env_vars",
+			extension.preferences.get("excluded_env_vars", "")
+		)
 
 
 class PreferencesUpdateEventListener(EventListener):
