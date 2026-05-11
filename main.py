@@ -34,19 +34,39 @@ class Utils:
 
 class Code:
 	path_dirs = ("/usr/bin", "/bin", "/snap/bin")
-	variants = ("Code", "VSCodium")
+	variants = (
+		{
+			"name": "Code",
+			"binary": "code",
+			"config": "Code",
+			"shared_state_dir": ".vscode-shared",
+		},
+		{
+			"name": "VSCodium",
+			"binary": "codium",
+			"config": "VSCodium",
+			"shared_state_dir": ".vscodium-shared",
+		},
+		{
+			"name": "Code - Insiders",
+			"binary": "code-insiders",
+			"config": "Code - Insiders",
+			"shared_state_dir": ".vscode-insiders-shared",
+		},
+	)
 
 	def __init__(self):
 		self.installed_path = None
 		self.config_path = None
+		self.shared_state_db = None
 		self.global_state_db = None
 		self.storage_json = None
 
 		logger.debug('locating installation and config directories')
 		for path in (pathlib.Path(path_dir) for path_dir in Code.path_dirs):
 			for variant in Code.variants:
-				installed_path = path / variant.lower()
-				config_path = pathlib.Path.home() / ".config" / variant
+				installed_path = path / variant["binary"]
+				config_path = pathlib.Path.home() / ".config" / variant["config"]
 				logger.debug('evaluating installation dir %s and config dir %s',
 				             installed_path, config_path)
 				if installed_path.exists() and config_path.exists() and (config_path / "User" / "globalStorage" / "storage.json").exists():
@@ -54,6 +74,7 @@ class Code:
 					             installed_path, config_path)
 					self.installed_path = installed_path
 					self.config_path = config_path
+					self.shared_state_db = self.get_shared_state_db(variant)
 					self.global_state_db = config_path / 'User' / 'globalStorage' / 'state.vscdb'
 					self.storage_json = config_path / 'User' / 'globalStorage' / 'storage.json'
 					return
@@ -66,29 +87,64 @@ class Code:
 	def get_recents(self):
 
 		# Current
-		if self.global_state_db.exists():
-			logger.debug('getting recents from global state database')
+		for global_state_db in self.get_global_state_databases():
+			logger.debug('getting recents from global state database %s', global_state_db)
 			try:
-				return self.get_recents_global_state()
+				return self.get_recents_global_state(global_state_db)
 			except Exception as e:
-				logger.error('getting recents from global state database failed', e)
-				if not self.storage_json.exists():
-					raise e
+				logger.debug('getting recents from global state database %s failed: %s',
+				             global_state_db, e)
 
 		# Legacy
 		if self.storage_json.exists():
 			logger.debug('getting recents from storage.json (legacy)')
-			return self.get_recents_legacy()
+			try:
+				return self.get_recents_legacy()
+			except Exception as e:
+				logger.warning('getting recents from storage.json failed: %s', e)
 
-	def get_recents_global_state(self):
-		logger.debug('connecting to global state database %s', self.global_state_db)
-		con = sqlite3.connect(self.global_state_db)
-		cur = con.cursor()
-		cur.execute(
-			'SELECT value FROM ItemTable WHERE key = "history.recentlyOpenedPathsList"')
-		json_code, = cur.fetchone()
+		return []
+
+	def get_global_state_databases(self):
+		dbs = []
+		shared_state_db = getattr(self, "shared_state_db", None)
+		if shared_state_db:
+			dbs.append(shared_state_db)
+
+		if self.global_state_db:
+			dbs.append(self.global_state_db)
+			backup_db = pathlib.Path(str(self.global_state_db) + '.backup')
+			if backup_db.exists():
+				dbs.append(backup_db)
+
+		return [db for db in dbs if db.exists()]
+
+	@staticmethod
+	def get_shared_state_db(variant):
+		shared_dir = variant.get("shared_state_dir")
+		if not shared_dir:
+			return None
+
+		return pathlib.Path.home() / shared_dir / "sharedStorage" / "state.vscdb"
+
+	def get_recents_global_state(self, global_state_db=None):
+		global_state_db = global_state_db or self.global_state_db
+		logger.debug('connecting to global state database %s', global_state_db)
+		con = sqlite3.connect(global_state_db)
+		try:
+			cur = con.cursor()
+			cur.execute(
+				'SELECT value FROM ItemTable WHERE key = "history.recentlyOpenedPathsList"')
+			row = cur.fetchone()
+		finally:
+			con.close()
+
+		if row is None:
+			raise KeyError('history.recentlyOpenedPathsList')
+
+		json_code, = row
 		paths_list = json.loads(json_code)
-		entries = paths_list['entries']
+		entries = paths_list.get('entries', [])
 		logger.debug('found %d entries in global state database', len(entries))
 		return self.parse_entry_paths(entries)
 
@@ -98,10 +154,28 @@ class Code:
 		:uri https://code.visualstudio.com/updates/v1_64
 		"""
 		logger.debug('loading storage.json')
-		storage = json.load(self.storage_json.open("r"))
-		entries = storage["openedPathsList"]["entries"]
+		with self.storage_json.open("r") as storage_file:
+			storage = json.load(storage_file)
+
+		if "openedPathsList" in storage:
+			entries = storage["openedPathsList"]["entries"]
+		else:
+			entries = self.get_profile_association_entries(storage)
+
 		logger.debug('found %d entries in storage.json', len(entries))
 		return self.parse_entry_paths(entries)
+
+	@staticmethod
+	def get_profile_association_entries(storage):
+		workspaces = storage.get("profileAssociations", {}).get("workspaces", {})
+		entries = []
+		for uri in workspaces:
+			if uri.endswith(".code-workspace"):
+				entries.append({"workspace": {"configPath": uri}})
+			else:
+				entries.append({"folderUri": uri})
+
+		return entries
 
 	@staticmethod
 	def parse_entry_paths(entries):
@@ -184,7 +258,7 @@ class CodeExtension(Extension):
 		if query_raw.strip() != "":
 			items.append(
 				ExtensionSmallResultItem(
-					icon=Utils.get_path(f"images/icon.svg"),
+					icon=Utils.get_path("images/icon.svg"),
 					name=query_raw,
 					on_enter=ExtensionCustomAction({'option': '', 'uri':query_raw}),
 				)
@@ -208,8 +282,8 @@ class KeywordQueryEventListener(EventListener):
 			items.append(
 				ExtensionResultItem(
 					icon=Utils.get_path("images/icon.svg"),
-					name="No VS Code?",
-					description="Can't find the VS Code's `code` command in your system :(",
+					name="No VS Code family app?",
+					description="Can't find a supported VS Code, VSCodium, or VS Code Insiders command in your system :(",
 					highlightable=False,
 					on_enter=HideWindowAction(),
 				)
